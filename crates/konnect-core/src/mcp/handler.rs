@@ -2952,6 +2952,11 @@ mod component_properties_dispatch_tests {
             "mirror_y": false,
             "uuid": R1_UUID
         }]);
+        expected["sheet_placements"] = json!([{
+            "project": "component_fields_kicad10",
+            "path": "/a73252f6-017c-453c-8321-f1201f92efed",
+            "reference": "R1"
+        }]);
         assert_eq!(r1, expected);
 
         // KiCad saved U1's unit 2 first; the component is still unit 1.

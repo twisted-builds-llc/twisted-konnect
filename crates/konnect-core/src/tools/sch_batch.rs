@@ -999,6 +999,7 @@ async fn handle_bulk_move(
     let mut edits: Vec<SexpEdit> = Vec::new();
     let mut moved: Vec<serde_json::Value> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
+    let mut moved_blocks = HashSet::new();
 
     for ref_val in &refs {
         let reference = match ref_val.as_str() {
@@ -1011,6 +1012,13 @@ async fn handle_bulk_move(
         let blocks = find_all_symbol_instance_blocks(&content, reference);
         if blocks.is_empty() {
             errors.push(format!("'{}' not found", reference));
+            continue;
+        }
+        // Two names of one part on a reused sheet would move it twice.
+        if blocks.iter().any(|(start, _)| !moved_blocks.insert(*start)) {
+            errors.push(format!(
+                "'{reference}' names a part this call already moves"
+            ));
             continue;
         }
 
@@ -1176,6 +1184,17 @@ async fn handle_batch_edit(
             }
         };
 
+        let Some(&(start, end)) = find_all_symbol_instance_blocks(&content, reference).first()
+        else {
+            errors.push(format!("Component '{reference}' not found"));
+            continue;
+        };
+        // Two names of one part on a reused sheet are the same assignment.
+        let identity = konnect_sexp::parse_sexp(&content[start..end])
+            .ok()
+            .and_then(|node| node.find_str("uuid").map(str::to_string))
+            .unwrap_or_else(|| reference.to_string());
+
         let mut component_changes: Vec<String> = Vec::new();
         let mut field_results = Vec::new();
         let mut updated_fields = BTreeSet::new();
@@ -1223,7 +1242,7 @@ async fn handle_batch_edit(
         }
 
         for (field, new_val, may_create) in specs {
-            if !seen_assignments.insert((reference.to_string(), field.clone())) {
+            if !seen_assignments.insert((identity.clone(), field.clone())) {
                 errors.push(format!(
                     "Duplicate assignment for field '{field}' on '{reference}'"
                 ));
@@ -1319,10 +1338,6 @@ async fn handle_structural_batch_delete(
         }
     };
     let instances = extract_symbol_instances(&tree);
-    let available_references = instances
-        .iter()
-        .map(|instance| instance.reference.clone())
-        .collect::<BTreeSet<_>>();
     let mut reference_by_uuid: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for instance in &instances {
         if let Some(uuid) = &instance.uuid {
@@ -1351,7 +1366,7 @@ async fn handle_structural_batch_delete(
                 continue;
             }
         };
-        if !available_references.contains(reference) {
+        if konnect_sexp::schematic::symbols_named(&instances, reference).is_empty() {
             errors.push(format!("Component '{}' not found", reference));
             continue;
         }
@@ -1445,7 +1460,8 @@ async fn handle_structural_batch_delete(
             json!({
                 "reference": reference,
                 "deleted_units": unit_uuids.len(),
-                "deleted_unit_uuids": unit_uuids
+                "deleted_unit_uuids": unit_uuids,
+                "deleted_sheet_placements": outcome.placements_by_reference[reference]
             })
         })
         .collect::<Vec<_>>();
@@ -1874,6 +1890,20 @@ async fn handle_validate_component_connections(
         .unwrap_or_default();
     let ignore_power_pins = args["ignore_power_pins"].as_bool().unwrap_or(false);
     let (_, tree) = read_schematic(&sch_path)?;
+    // The index labels pins with the Reference property, which on a reused
+    // sheet need not be the name the caller used.
+    let instances = extract_symbol_instances(&tree);
+    let filter_refs: HashSet<String> = filter_refs
+        .into_iter()
+        .flat_map(|reference| {
+            let mut shown = konnect_sexp::schematic::symbols_named(&instances, &reference)
+                .into_iter()
+                .map(|instance| instance.reference.clone())
+                .collect::<Vec<_>>();
+            shown.push(reference);
+            shown
+        })
+        .collect();
     let wires = extract_wires(&tree);
     let buses = extract_buses(&tree);
     let labels = extract_all_net_labels(&tree);

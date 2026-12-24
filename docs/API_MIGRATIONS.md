@@ -3,6 +3,49 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: parts on a sheet placed more than once can be edited and renamed (minor release)
+
+A sheet file placed several times stores each part once, with one designator per
+placement. Schematic tools treated differing designators as damage and refused
+with `stale_target`, and they found the part only by the name in its `Reference`
+property, which is whichever placement KiCad saved last.
+
+- `reference` now accepts the part's designator on any placement, in every
+  schematic tool that looks a component up by name. Symbols that carry instance
+  records for several projects still answer only to their `Reference` property.
+- Edits to the part itself (symbol, value, footprint, fields, position) apply
+  once and leave every placement's designator as it was.
+- `edit_schematic_component` with `new_reference` renames only the placements now
+  called `reference`. The new optional `sheet_instance_path` picks one placement
+  when several share the name, or when two parts carry it on different ones.
+- Component replies add `sheet_placements`: `project`, `path` and `reference` for
+  each placement. `list_schematic_components` adds it only where the names differ.
+- Deleting a part still removes it from every placement. The reply now lists them
+  in `deleted_sheet_placements`.
+- `batch_edit_schematic_components` reports an unknown reference as
+  `Component 'X' not found`, not as a missing field. Two names of one part count
+  as one part, so a second assignment to the same field is a duplicate.
+  `bulk_move_schematic_components` likewise moves such a part once.
+- Two parts sharing a designator on different placements are refused as
+  `ambiguous_target`. Real damage is still refused: a property that names no
+  placement, a placement without a designator, duplicate UUIDs, and units of one
+  part that disagree about a placement.
+
+## Unreleased: `annotate_schematic` can start from a chosen number (minor release)
+
+The optional `start_number` is the lowest number handed out; each new designator
+gets the first free number from there up. The default stays 1, and existing
+designators are kept.
+
+## Unreleased: `add_wire` and `batch_add_wire` meet off-grid pins (minor release)
+
+Both tools snapped every wire end to the 1.27 mm grid without saying so, so a
+wire to a pin on a half grid missed it. An end within 0.05 mm of a pin or an
+existing wire end is now written exactly there, and horizontal or vertical runs
+from it stay straight. Any other end still snaps to the grid. Both replies add
+`warnings`, one entry per wire that moved, and `batch_add_wire` adds `wires`, the
+coordinates written.
+
 ## Unreleased: omitted rectangular symbol pin coordinates are distributed (patch release)
 
 `create_symbol` no longer places every coordinate-less rectangular-unit pin at

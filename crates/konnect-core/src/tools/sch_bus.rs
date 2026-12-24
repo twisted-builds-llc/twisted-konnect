@@ -342,9 +342,8 @@ async fn handle_connect_pins_to_bus(
 
         // Resolve against the unit that actually owns the pin — a multi-unit
         // part repeats its reference on every unit.
-        let ep = instances
-            .iter()
-            .filter(|i| i.reference == reference)
+        let ep = konnect_sexp::schematic::symbols_named(&instances, reference)
+            .into_iter()
             .find_map(|inst| {
                 let sym = lib_syms
                     .iter()

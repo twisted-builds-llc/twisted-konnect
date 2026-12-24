@@ -400,7 +400,13 @@ pub(crate) fn plan_annotation(
     project: &str,
     resolve_duplicates: bool,
 ) -> AnnotationPlan {
-    plan_annotation_reserving(symbols, project, &Reserved::default(), resolve_duplicates)
+    plan_annotation_reserving(
+        symbols,
+        project,
+        &Reserved::default(),
+        resolve_duplicates,
+        1,
+    )
 }
 
 /// Numbers in use per prefix on the project's other sheets, so the file being
@@ -413,6 +419,7 @@ pub(crate) fn plan_annotation_reserving(
     project: &str,
     reserved: &Reserved,
     resolve_duplicates: bool,
+    start_number: u32,
 ) -> AnnotationPlan {
     let mut plan = AnnotationPlan {
         project: project.to_string(),
@@ -597,7 +604,9 @@ pub(crate) fn plan_annotation_reserving(
     for (path, _, members) in allocations {
         let prefix = parse_designator(&symbols[members[0].0].paths[members[0].1].reference).prefix;
         let taken = used.entry(prefix.clone()).or_default();
-        let number = (1u32..).find(|n| !taken.contains(n)).unwrap_or(1);
+        let number = (start_number..)
+            .find(|n| !taken.contains(n))
+            .unwrap_or(start_number);
         taken.insert(number);
         let to = format_designator(&prefix, number);
         for (si, pi) in members {
@@ -823,13 +832,26 @@ pub(crate) fn verify_applied(
 
 // ─── Run ──────────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct AnnotateOptions {
     pub resolve_duplicates: bool,
     pub dry_run: bool,
+    /// Lowest number handed out, as in eeschema's "first free number after".
+    pub start_number: u32,
     /// Project whose instance records are annotated; `None` resolves it from
     /// the schematic's owner (its `.kicad_pro`) or the only project named.
     pub project: Option<String>,
+}
+
+impl Default for AnnotateOptions {
+    fn default() -> Self {
+        Self {
+            resolve_duplicates: false,
+            dry_run: false,
+            start_number: 1,
+            project: None,
+        }
+    }
 }
 
 pub(crate) fn opt_string(args: &Value, key: &str) -> Result<Option<String>, CallToolResult> {
@@ -1039,6 +1061,7 @@ fn body(
         "schematic": path.display().to_string(),
         "dry_run": options.dry_run,
         "resolve_duplicates": options.resolve_duplicates,
+        "start_number": options.start_number,
         "written": written,
         "project": plan.project,
         "paths": plan.paths,
@@ -1103,7 +1126,13 @@ fn annotate_file_with_persistence(
         Some(root) => reserved_on_other_sheets(root, path, &project),
         None => (Reserved::new(), Vec::new(), Vec::new()),
     };
-    let plan = plan_annotation_reserving(&before, &project, &reserved, options.resolve_duplicates);
+    let plan = plan_annotation_reserving(
+        &before,
+        &project,
+        &reserved,
+        options.resolve_duplicates,
+        options.start_number,
+    );
     let target = path.display().to_string();
     let requested = plan.assignments.len() + plan.unresolved.len();
 
@@ -1230,8 +1259,13 @@ fn annotate_file_with_persistence(
         );
     }
     // What still needs a decision after the write, read from the file.
-    let remaining =
-        plan_annotation_reserving(&committed, &project, &reserved, options.resolve_duplicates);
+    let remaining = plan_annotation_reserving(
+        &committed,
+        &project,
+        &reserved,
+        options.resolve_duplicates,
+        options.start_number,
+    );
     let status = if remaining.assignments.is_empty() && remaining.unresolved.is_empty() {
         OutcomeStatus::Complete
     } else {
@@ -1508,6 +1542,7 @@ mod tests {
         let result = annotate_file(
             &path,
             AnnotateOptions {
+                start_number: 1,
                 resolve_duplicates: true,
                 dry_run: false,
                 project: None,
@@ -1623,6 +1658,7 @@ mod tests {
         let body = response_json(&annotate_file(
             &path,
             AnnotateOptions {
+                start_number: 1,
                 resolve_duplicates: true,
                 dry_run: false,
                 project: None,
@@ -1706,6 +1742,7 @@ mod tests {
         let body = response_json(&annotate_file(
             &path,
             AnnotateOptions {
+                start_number: 1,
                 resolve_duplicates: true,
                 dry_run: true,
                 project: None,
@@ -1983,6 +2020,7 @@ mod tests {
         let body = response_json(&annotate_file(
             &path,
             AnnotateOptions {
+                start_number: 1,
                 resolve_duplicates: true,
                 dry_run: false,
                 project: Some("adj".into()),
@@ -2042,6 +2080,7 @@ mod tests {
         let body = response_json(&annotate_file(
             &path,
             AnnotateOptions {
+                start_number: 1,
                 resolve_duplicates: false,
                 dry_run: false,
                 project: Some("adj".into()),
@@ -2095,6 +2134,7 @@ mod tests {
         let body = response_json(&annotate_file(
             &path,
             AnnotateOptions {
+                start_number: 1,
                 resolve_duplicates: true,
                 dry_run: false,
                 project: None,
@@ -2129,6 +2169,7 @@ mod tests {
         let wrong = annotate_file(
             &path,
             AnnotateOptions {
+                start_number: 1,
                 resolve_duplicates: false,
                 dry_run: true,
                 project: Some("nope".into()),
@@ -2142,6 +2183,7 @@ mod tests {
         let named = response_json(&annotate_file(
             &path,
             AnnotateOptions {
+                start_number: 1,
                 resolve_duplicates: false,
                 dry_run: true,
                 project: Some("other".into()),

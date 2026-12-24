@@ -322,6 +322,24 @@ async fn handle_get_net_connectivity(
     })))
 }
 
+/// The placed pins of the component called `reference`, by the same rule every
+/// other lookup uses, so either name of a part on a reused sheet finds them.
+fn pins_of_component<P>(
+    placed: Vec<(konnect_sexp::schematic::SymbolInstance, P)>,
+    reference: &str,
+) -> Vec<(konnect_sexp::schematic::SymbolInstance, P)> {
+    let names = placed
+        .iter()
+        .map(|(instance, _)| instance.names())
+        .collect::<Vec<_>>();
+    let selected = konnect_sexp::schematic::select_named(&names, reference);
+    placed
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, entry)| selected.contains(&index).then_some(entry))
+        .collect()
+}
+
 async fn handle_get_pin_connections(
     args: &serde_json::Value,
     _ctx: &ToolContext,
@@ -339,15 +357,11 @@ async fn handle_get_pin_connections(
     let instances = extract_symbol_instances(&tree);
     let wires = extract_wires(&tree);
     let labels = extract_all_net_labels(&tree);
-    if !instances
-        .iter()
-        .any(|instance| instance.reference == reference)
-    {
+    if konnect_sexp::schematic::symbols_named(&instances, &reference).is_empty() {
         return Err(anyhow::anyhow!("Component '{}' not found", reference));
     }
-    let pin_ep = placed_pins_by_reference(&tree)
+    let pin_ep = pins_of_component(placed_pins_by_reference(&tree), &reference)
         .into_iter()
-        .filter(|(instance, _)| instance.reference == reference)
         .flat_map(|(_, pins)| pins)
         .find(|(pin, _)| pin.number == pin_number)
         .map(|(pin, transform)| konnect_sexp::schematic::pin_endpoint(&pin, transform));
@@ -379,22 +393,21 @@ async fn handle_get_component_nets(
     let instances = extract_symbol_instances(&tree);
     let wires = extract_wires(&tree);
     let labels = extract_all_net_labels(&tree);
-    if !instances
-        .iter()
-        .any(|instance| instance.reference == reference)
-    {
+    if konnect_sexp::schematic::symbols_named(&instances, &reference).is_empty() {
         return Err(anyhow::anyhow!("Component '{}' not found", reference));
     }
     let mut g = net_graph_for(&tree, &wires, &labels);
-    let pins: Vec<serde_json::Value> = placed_pins_by_reference(&tree)
-        .into_iter()
-        .filter(|(instance, _)| instance.reference == reference)
-        .flat_map(|(_, pins)| pins)
-        .map(|(pin, transform)| {
-            let (px, py) = konnect_sexp::schematic::pin_endpoint(&pin, transform);
-            json!({ "pin": pin.number, "name": pin.name, "x": px, "y": py, "net": g.net_at(px, py) })
-        })
-        .collect();
+    let pins: Vec<serde_json::Value> = pins_of_component(
+        placed_pins_by_reference(&tree),
+        &reference,
+    )
+    .into_iter()
+    .flat_map(|(_, pins)| pins)
+    .map(|(pin, transform)| {
+        let (px, py) = konnect_sexp::schematic::pin_endpoint(&pin, transform);
+        json!({ "pin": pin.number, "name": pin.name, "x": px, "y": py, "net": g.net_at(px, py) })
+    })
+    .collect();
     Ok(CallToolResult::json(
         &json!({ "reference": reference, "pins": pins }),
     ))
@@ -846,10 +859,7 @@ async fn handle_get_connected_items(
     let instances = extract_symbol_instances(&tree);
     let wires = extract_wires(&tree);
     let labels = extract_all_net_labels(&tree);
-    if !instances
-        .iter()
-        .any(|instance| instance.reference == reference)
-    {
+    if konnect_sexp::schematic::symbols_named(&instances, &reference).is_empty() {
         return Ok(CallToolResult::error(format!(
             "Component '{}' not found",
             reference
@@ -864,10 +874,7 @@ async fn handle_get_connected_items(
     // net's items entirely.
     let mut connected_roots: HashSet<(i64, i64)> = HashSet::new();
     let mut connected_nets: BTreeSet<String> = BTreeSet::new();
-    for (_, pins) in placed_pins
-        .iter()
-        .filter(|(instance, _)| instance.reference == reference)
-    {
+    for (_, pins) in pins_of_component(placed_pins.clone(), &reference).iter() {
         for (pin, transform) in pins {
             let (px, py) = konnect_sexp::schematic::pin_endpoint(pin, *transform);
             let root = g.root_at(px, py);

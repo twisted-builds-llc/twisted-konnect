@@ -324,15 +324,17 @@ fn resolve_by_reference(
     reference: &str,
 ) -> Result<ResolvedNavigationObject, NavigationTargetError> {
     let mut candidates = match request.editor {
-        IpcEditorKind::Schematic => konnect_sexp::schematic::extract_symbol_instances(tree)
-            .into_iter()
-            .filter(|symbol| symbol.reference == reference)
-            .map(|symbol| ResolvedNavigationObject {
-                kiid: symbol.uuid.unwrap_or_default(),
-                object_type: "schematic_symbol".to_string(),
-                human_reference: Some(symbol.reference),
-            })
-            .collect::<Vec<_>>(),
+        IpcEditorKind::Schematic => konnect_sexp::schematic::symbols_named(
+            &konnect_sexp::schematic::extract_symbol_instances(tree),
+            reference,
+        )
+        .into_iter()
+        .map(|symbol| ResolvedNavigationObject {
+            kiid: symbol.uuid.clone().unwrap_or_default(),
+            object_type: "schematic_symbol".to_string(),
+            human_reference: Some(reference.to_string()),
+        })
+        .collect::<Vec<_>>(),
         IpcEditorKind::Pcb => konnect_sexp::board::footprints(tree)
             .into_iter()
             .filter_map(|footprint| {

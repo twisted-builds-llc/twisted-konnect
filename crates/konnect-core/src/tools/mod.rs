@@ -47,6 +47,8 @@ pub mod sch_wiring;
 pub mod schematic_builder;
 #[cfg(test)]
 mod schematic_placement_tests;
+#[cfg(test)]
+mod shared_sheet_tests;
 pub mod svg_import;
 pub mod templates;
 pub mod verification;
@@ -1485,7 +1487,7 @@ pub(crate) const FALLBACK_VALUE_AT: (f64, f64, f64) = (0.0, -3.81, 0.0);
 
 // ─── Schematic text helpers ──────────────────────────────────────────────────
 
-/// Byte range of the placed `(symbol …)` block whose Reference property is
+/// Byte range of the first placed `(symbol …)` block of the component called
 /// `reference`, for the text-editing tool paths.
 ///
 /// Works regardless of indentation — eeschema saves with tabs, this crate's
@@ -1499,8 +1501,8 @@ pub fn find_symbol_instance_block(content: &str, reference: &str) -> Option<(usi
         .next()
 }
 
-/// Byte ranges of *every* placed `(symbol …)` block whose Reference property is
-/// `reference`, in file order.
+/// Byte ranges of *every* placed `(symbol …)` block that makes up the component
+/// called `reference`, in file order.
 ///
 /// A multi-unit part is placed as one instance **per unit**, and every instance
 /// repeats the same reference — a 74HC14 is seven `U6` blocks. Anything the
@@ -1509,12 +1511,52 @@ pub fn find_symbol_instance_block(content: &str, reference: &str) -> Option<(usi
 /// deleting one unit's block leaves the rest behind as orphans. Use this rather
 /// than [`find_symbol_instance_block`] wherever the operation is about the
 /// *component*; the singular form is for operations about one placement.
+///
+/// On a sheet file placed more than once the name may be the one another
+/// placement uses, which only the `(instances …)` block records. Which symbols
+/// that adds is [`konnect_sexp::schematic::select_named`]'s rule.
 pub fn find_all_symbol_instance_blocks(content: &str, reference: &str) -> Vec<(usize, usize)> {
-    let ref_search = format!(r#"(property "Reference" "{reference}""#);
+    use konnect_sexp::schematic::{extract_symbol_instances, select_named, SymbolNames};
+
+    let mut blocks =
+        placed_blocks_containing(content, &format!(r#"(property "Reference" "{reference}""#));
+    let shown = blocks.len();
+    for block in placed_blocks_containing(content, &format!(r#"(reference "{reference}")"#)) {
+        if !blocks.contains(&block) {
+            blocks.push(block);
+        }
+    }
+    if blocks.len() > shown {
+        let names = blocks
+            .iter()
+            .enumerate()
+            .map(|(index, &(start, end))| {
+                konnect_sexp::parse_sexp(&format!("(kicad_sch {})", &content[start..end]))
+                    .ok()
+                    .and_then(|tree| extract_symbol_instances(&tree).pop())
+                    .map(|instance| instance.names())
+                    // Too malformed to parse: keep what the text search proved.
+                    .unwrap_or_else(|| SymbolNames {
+                        property: if index < shown { reference } else { "" }.to_string(),
+                        ..SymbolNames::default()
+                    })
+            })
+            .collect::<Vec<_>>();
+        blocks = select_named(&names, reference)
+            .into_iter()
+            .map(|index| blocks[index])
+            .collect();
+    }
+    blocks.sort_unstable();
+    blocks
+}
+
+/// Byte ranges of the placed `(symbol …)` blocks containing `needle`.
+fn placed_blocks_containing(content: &str, needle: &str) -> Vec<(usize, usize)> {
     let mut blocks: Vec<(usize, usize)> = Vec::new();
     let mut from = 0usize;
 
-    while let Some(rel) = content[from..].find(&ref_search) {
+    while let Some(rel) = content[from..].find(needle) {
         let ref_pos = from + rel;
         if let Some((start, end)) =
             konnect_sexp::writer::find_enclosing_block(content, "symbol", ref_pos)
@@ -1526,7 +1568,7 @@ pub fn find_all_symbol_instance_blocks(content: &str, reference: &str) -> Vec<(u
                 blocks.push((start, end));
             }
         }
-        from = ref_pos + ref_search.len();
+        from = ref_pos + needle.len();
     }
     blocks
 }

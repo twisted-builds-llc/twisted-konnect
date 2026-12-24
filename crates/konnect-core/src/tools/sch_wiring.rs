@@ -31,7 +31,9 @@ pub fn tools() -> Vec<ToolDef> {
         tool!(
             "add_wire",
             "Add a wire segment between two points. The wire must be horizontal or vertical. \
-             T-junctions are automatically detected and junction dots inserted.",
+             T-junctions are automatically detected and junction dots inserted. An end on a pin \
+             or an existing wire end is written exactly there; any other end snaps to the \
+             1.27 mm grid, and 'warnings' says when that moved the wire.",
             json!({
                 "type": "object",
                 "properties": {
@@ -45,7 +47,10 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "batch_add_wire",
-            "Add multiple wire segments in a single file read/write cycle.",
+            "Add multiple wire segments in a single file read/write cycle. An end on a pin or \
+             an existing wire end is written exactly there, and a horizontal or vertical run \
+             from it stays straight; any other end snaps to the 1.27 mm grid. 'wires' returns \
+             the coordinates written, 'warnings' names each wire that moved.",
             json!({
                 "type": "object",
                 "properties": {
@@ -443,6 +448,124 @@ fn find_first_symbol_instance(content: &str) -> Option<usize> {
 
 // ─── Bridge: convert konnect-schematic-editor wires to konnect_sexp wires ──────
 
+/// How far off a pin or wire end a requested wire end may be and still mean it.
+const WIRE_ANCHOR_TOLERANCE: f64 = 0.05;
+
+type Segment = ((f64, f64), (f64, f64));
+
+/// Where each requested wire is written.
+///
+/// An end on a pin or on an existing wire's end goes exactly there: a part can
+/// sit off the 1.27 mm grid, and a wire snapped to the grid would miss it.
+/// Such an end also fixes the shared coordinate of the horizontal or vertical
+/// wires that leave it, so a route from an off-grid pin stays straight and its
+/// corners stay joined whatever order the segments come in. Everything else
+/// snaps to the grid.
+fn place_wire_ends(requested: &[Segment], anchors: &[(f64, f64)]) -> Vec<Segment> {
+    use konnect_sexp::geometry::points_coincident;
+
+    let mut nodes: Vec<(f64, f64)> = Vec::new();
+    let mut node_of = |point: (f64, f64)| {
+        nodes
+            .iter()
+            .position(|node| points_coincident(node.0, node.1, point.0, point.1, 0.001))
+            .unwrap_or_else(|| {
+                nodes.push(point);
+                nodes.len() - 1
+            })
+    };
+    let ends = requested
+        .iter()
+        .map(|&(start, end)| (node_of(start), node_of(end)))
+        .collect::<Vec<_>>();
+
+    let mut fixed = nodes
+        .iter()
+        .map(|&(x, y)| {
+            let nearest = anchors
+                .iter()
+                .map(|&(ax, ay)| ((ax - x).hypot(ay - y), (ax, ay)))
+                .filter(|&(distance, _)| distance <= WIRE_ANCHOR_TOLERANCE)
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            match nearest {
+                Some((_, (ax, ay))) => (Some(ax), Some(ay)),
+                None => (None, None),
+            }
+        })
+        .collect::<Vec<_>>();
+    loop {
+        let mut is_changed = false;
+        for &(a, b) in &ends {
+            for (from, to) in [(a, b), (b, a)] {
+                if (nodes[a].0 - nodes[b].0).abs() < 0.001
+                    && fixed[to].0.is_none()
+                    && fixed[from].0.is_some()
+                {
+                    fixed[to].0 = fixed[from].0;
+                    is_changed = true;
+                }
+                if (nodes[a].1 - nodes[b].1).abs() < 0.001
+                    && fixed[to].1.is_none()
+                    && fixed[from].1.is_some()
+                {
+                    fixed[to].1 = fixed[from].1;
+                    is_changed = true;
+                }
+            }
+        }
+        if !is_changed {
+            break;
+        }
+    }
+    let written = |node: usize| {
+        let (x, y) = snap_point(nodes[node].0, nodes[node].1, 1.27);
+        (fixed[node].0.unwrap_or(x), fixed[node].1.unwrap_or(y))
+    };
+    ends.iter()
+        .map(|&(a, b)| (written(a), written(b)))
+        .collect()
+}
+
+/// Pins and existing wire ends: what a new wire can be meant to meet.
+fn wire_anchors(sch: &cse::Schematic, pins: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    pins.iter()
+        .copied()
+        .chain(sch.wires.iter().flat_map(|wire| [wire.start, wire.end]))
+        .collect()
+}
+
+fn segment_json(((x1, y1), (x2, y2)): Segment) -> serde_json::Value {
+    json!({ "x1": x1, "y1": y1, "x2": x2, "y2": y2 })
+}
+
+/// One warning per wire that was not written where it was asked for.
+fn moved_wire_warnings(requested: &[Segment], written: &[Segment]) -> Vec<String> {
+    let differs = |a: (f64, f64), b: (f64, f64)| {
+        !konnect_sexp::geometry::points_coincident(a.0, a.1, b.0, b.1, 0.001)
+    };
+    requested
+        .iter()
+        .zip(written)
+        .enumerate()
+        .filter(|(_, (asked, got))| differs(asked.0, got.0) || differs(asked.1, got.1))
+        .map(|(index, (asked, got))| {
+            format!(
+                "wires[{index}] was requested at ({}, {}) to ({}, {}) and written at ({}, {}) to \
+                 ({}, {}): an end that is not on a pin or an existing wire end snaps to the \
+                 1.27 mm grid",
+                asked.0 .0,
+                asked.0 .1,
+                asked.1 .0,
+                asked.1 .1,
+                got.0 .0,
+                got.0 .1,
+                got.1 .0,
+                got.1 .1
+            )
+        })
+        .collect()
+}
+
 fn cse_wires_to_sexp(sch: &cse::Schematic) -> Vec<konnect_sexp::schematic::Wire> {
     sch.wires
         .iter()
@@ -585,10 +708,12 @@ async fn handle_add_wire(
         Err(e) => return Ok(e),
     };
 
-    let (x1, y1) = snap_point(x1, y1, 1.27);
-    let (x2, y2) = snap_point(x2, y2, 1.27);
-
     let mut sch = cse::Schematic::load(&sch_path)?;
+    let (_, tree) = read_schematic(&sch_path)?;
+    let pins = crate::tools::all_pin_endpoints(&tree);
+    let requested = [((x1, y1), (x2, y2))];
+    let written = place_wire_ends(&requested, &wire_anchors(&sch, &pins));
+    let ((x1, y1), (x2, y2)) = written[0];
 
     // T-junction detection: bridge cse wires to konnect_sexp wires
     let mut existing_wires = cse_wires_to_sexp(&sch);
@@ -604,14 +729,13 @@ async fn handle_add_wire(
     sch.add_wire(x1, y1, x2, y2);
     add_missing_junctions(&mut sch, &junctions);
     // Pins the new wire passes over mid-segment also need junction dots.
-    let (_, tree) = read_schematic(&sch_path)?;
-    let pins = crate::tools::all_pin_endpoints(&tree);
     add_missing_junctions(&mut sch, &pins_mid_segment(&pins, x1, y1, x2, y2));
     sch.overwrite()?;
 
-    Ok(CallToolResult::json(
-        &json!({ "added_wire": { "x1": x1, "y1": y1, "x2": x2, "y2": y2 } }),
-    ))
+    Ok(CallToolResult::json(&json!({
+        "added_wire": segment_json(written[0]),
+        "warnings": moved_wire_warnings(&requested, &written)
+    })))
 }
 
 async fn handle_batch_add_wire(
@@ -648,14 +772,16 @@ async fn handle_batch_add_wire(
         .map(|(_, tree)| crate::tools::all_pin_endpoints(&tree))
         .unwrap_or_default();
 
-    for w in &wires {
-        let x1 = w["x1"].as_f64().unwrap_or(0.0);
-        let y1 = w["y1"].as_f64().unwrap_or(0.0);
-        let x2 = w["x2"].as_f64().unwrap_or(0.0);
-        let y2 = w["y2"].as_f64().unwrap_or(0.0);
-        let (x1, y1) = snap_point(x1, y1, 1.27);
-        let (x2, y2) = snap_point(x2, y2, 1.27);
+    let requested = wires
+        .iter()
+        .map(|w| {
+            let at = |key: &str| w[key].as_f64().unwrap_or(0.0);
+            ((at("x1"), at("y1")), (at("x2"), at("y2")))
+        })
+        .collect::<Vec<Segment>>();
+    let written = place_wire_ends(&requested, &wire_anchors(&sch, &pins));
 
+    for &((x1, y1), (x2, y2)) in &written {
         // T-junction detection for each wire added incrementally.
         let mut existing_wires = cse_wires_to_sexp(&sch);
         existing_wires.push(konnect_sexp::schematic::Wire {
@@ -675,7 +801,11 @@ async fn handle_batch_add_wire(
     }
 
     sch.overwrite()?;
-    Ok(CallToolResult::json(&json!({ "added_wires": added })))
+    Ok(CallToolResult::json(&json!({
+        "added_wires": added,
+        "wires": written.iter().copied().map(segment_json).collect::<Vec<_>>(),
+        "warnings": moved_wire_warnings(&requested, &written)
+    })))
 }
 
 async fn handle_delete_wire(
@@ -2716,10 +2846,7 @@ pub(crate) fn resolve_placed_pin(
     // A multi-unit part places one instance per unit, all sharing the
     // reference, so any of them may own the pin: an LM2904's power pins live
     // on the unit the schematic draws separately from either amplifier.
-    let placed: Vec<_> = instances
-        .iter()
-        .filter(|i| i.reference == reference)
-        .collect();
+    let placed = konnect_sexp::schematic::symbols_named(instances, reference);
     let Some(first) = placed.first() else {
         anyhow::bail!("Component '{}' not found", reference);
     };

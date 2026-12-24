@@ -26,7 +26,8 @@ use konnect_sexp::{
     parse_sexp, prepare_command,
     schematic::{
         extract_lib_pins_for_unit, extract_symbol_instances, find_lib_symbol, pin_endpoint,
-        pin_outward_direction, read_schematic,
+        pin_outward_direction, read_schematic, select_named, symbols_named, SheetPlacement,
+        SymbolInstance, SymbolNames,
     },
     writer::{
         apply_edits, find_direct_child_blocks, read_consistent, write_atomic_if_unchanged, SexpEdit,
@@ -65,7 +66,7 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "delete_schematic_component",
-            "Remove a component by reference designator, including every placed unit of a multi-unit symbol.",
+            "Remove a component by reference designator, including every placed unit of a multi-unit symbol. On a sheet file placed more than once this removes the part from every placement; deleted_sheet_placements lists each one and the designator it had there.",
             json!({
                 "type": "object",
                 "properties": {
@@ -78,13 +79,14 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "edit_schematic_component",
-            "Update fields (Reference, Value, Footprint, custom properties) consistently across every placed unit of a component, and move or hide the text of any of them.",
+            "Update fields (Reference, Value, Footprint, custom properties) consistently across every placed unit of a component, and move or hide the text of any of them. On a sheet file placed more than once, 'reference' may be the part's designator on any placement; the reply lists them all in sheet_placements.",
             json!({
                 "type": "object",
                 "properties": {
                     "schematic": { "type": "string" },
                     "reference": { "type": "string", "description": "Current reference designator" },
-                    "new_reference": { "type": "string", "description": "New reference designator (optional)" },
+                    "new_reference": { "type": "string", "description": "New reference designator (optional). On a sheet file placed more than once, only the placements now called 'reference' are renamed; the others keep their own designators." },
+                    "sheet_instance_path": { "type": "string", "description": "Which placement of the sheet 'reference' and 'new_reference' mean, as listed in sheet_placements[].path (optional). Needed when two parts carry the same designator on different placements, or to rename one of several placements sharing it. Every other field belongs to the part itself and still changes on all placements." },
                     "value": { "type": "string", "description": "New value (optional)" },
                     "footprint": { "type": "string", "description": "New footprint (optional)" },
                     "datasheet": { "type": "string", "description": "New datasheet URL (optional)" },
@@ -117,7 +119,7 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "get_schematic_component",
-            "Get a component's shared properties and every placed unit's position. Use get_schematic_pin_locations for pins.",
+            "Get a component's shared properties, every placed unit's position, and its designator on every placement of the sheet (sheet_placements), any of which finds it. Use get_schematic_pin_locations for pins.",
             json!({
                 "type": "object",
                 "properties": {
@@ -252,6 +254,12 @@ pub fn tools() -> Vec<ToolDef> {
                         "type": "boolean",
                         "description": "Report what would be assigned without writing. Default false.",
                         "default": false
+                    },
+                    "start_number": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Lowest number to assign; each new designator gets the first free number from here up, e.g. 101 for a project numbered from 101. Existing designators are kept. Default 1.",
+                        "default": 1
                     },
                     "project": {
                         "type": "string",
@@ -866,7 +874,9 @@ pub(crate) struct ComponentTargetUnit {
     /// The placement's `(mirror ...)` axis, bound like rotation so a
     /// reflection that fails to reach the file cannot pass the readback.
     mirror: Option<String>,
-    instances: Vec<(String, String)>,
+    /// The designator on every placement of the sheet. An edit must leave the
+    /// ones it was not asked to rename exactly as found.
+    sheet_placements: Vec<SheetPlacement>,
 }
 
 impl ComponentTargetUnit {
@@ -884,12 +894,16 @@ impl ComponentTargetUnit {
         fields: &PlacementFields,
         unit: u32,
     ) -> Self {
-        let mut instances = context
+        let mut sheet_placements = context
             .instance_paths
             .iter()
-            .map(|path| (context.project_name.clone(), path.clone()))
+            .map(|path| SheetPlacement {
+                project: context.project_name.clone(),
+                path: path.clone(),
+                reference: reference.to_owned(),
+            })
             .collect::<Vec<_>>();
-        instances.sort();
+        sheet_placements.sort();
         Self {
             uuid: uuid.to_owned(),
             unit,
@@ -903,19 +917,121 @@ impl ComponentTargetUnit {
                 ("Value".to_owned(), fields.value.clone()),
                 ("Footprint".to_owned(), fields.footprint.clone()),
             ]),
-            instances,
+            sheet_placements,
         }
     }
 }
 
+fn placements_json(placements: &[SheetPlacement]) -> serde_json::Value {
+    placements
+        .iter()
+        .map(|entry| {
+            json!({
+                "project": entry.project,
+                "path": entry.path,
+                "reference": entry.reference
+            })
+        })
+        .collect()
+}
+
+/// `(project, path)` of every placement, the shape `instance_paths` reports.
+fn placement_paths(placements: &[SheetPlacement]) -> Vec<(&str, &str)> {
+    placements
+        .iter()
+        .map(|entry| (entry.project.as_str(), entry.path.as_str()))
+        .collect()
+}
+
+/// The typed model's view of what [`select_named`] matches on.
+fn typed_symbol_names(symbol: &cse::Symbol) -> SymbolNames {
+    SymbolNames {
+        property: symbol.reference().unwrap_or_default().to_owned(),
+        sheet_placements: symbol
+            .instances()
+            .into_iter()
+            .filter_map(|entry| {
+                Some(SheetPlacement {
+                    project: entry.project?,
+                    path: entry.path?,
+                    reference: entry.reference?,
+                })
+            })
+            .collect(),
+        lib_id: symbol.lib_id.clone(),
+        unit: symbol.unit,
+    }
+}
+
+fn describe_symbol(instance: &SymbolInstance) -> String {
+    let placements = instance
+        .sheet_placements
+        .iter()
+        .map(|entry| format!("{} on {}", entry.reference, entry.path))
+        .collect::<Vec<_>>();
+    format!(
+        "{} ({})",
+        instance.uuid.as_deref().unwrap_or("no UUID"),
+        placements.join(", ")
+    )
+}
+
+/// Refuse when `selected` is not the whole answer to `reference`: another
+/// symbol carries the same designator on some placement, or a placement packs
+/// these symbols together with units that were not selected. Either way an edit
+/// would reach a part the caller did not name.
+fn refuse_shared_designator(
+    all: &[SymbolInstance],
+    selected: &[&SymbolInstance],
+    reference: &str,
+) -> Result<(), ComponentDeleteTargetError> {
+    let is_selected = |symbol: &SymbolInstance| {
+        selected
+            .iter()
+            .any(|&candidate| std::ptr::eq(candidate, symbol))
+    };
+    let mut rivals = all
+        .iter()
+        .filter(|&symbol| !is_selected(symbol))
+        .filter(|&symbol| {
+            symbol.names().answers_to(reference)
+                || selected.iter().any(|&own| {
+                    own.lib_id == symbol.lib_id
+                        && own.unit != symbol.unit
+                        && own.sheet_placements.iter().any(|entry| {
+                            !entry.reference.ends_with('?')
+                                && symbol.sheet_placements.contains(entry)
+                        })
+                })
+        })
+        .peekable();
+    if rivals.peek().is_none() {
+        return Ok(());
+    }
+    Err(ComponentDeleteTargetError::Ambiguous {
+        target: format!("component {reference}"),
+        candidates: selected
+            .iter()
+            .copied()
+            .chain(rivals)
+            .map(describe_symbol)
+            .collect(),
+    })
+}
+
 /// Inspect every record before sorting: duplicate identities and conflicting
 /// project/unit records must not be collapsed into a plausible first answer.
+///
+/// Placements of a reused sheet normally carry different designators; the
+/// `Reference` property shows one of them. A property that shows none of them
+/// is stale.
 fn checked_instance_paths(
     path: &std::path::Path,
     symbol: &cse::Symbol,
-) -> Result<Vec<(String, String)>, ComponentDeleteTargetError> {
+) -> Result<Vec<SheetPlacement>, ComponentDeleteTargetError> {
     let mut identities = BTreeSet::new();
     let mut projects = BTreeSet::new();
+    let mut placements = Vec::new();
     for instance in symbol.instances() {
         let (Some(project), Some(instance_path), Some(reference), Some(unit)) = (
             instance.project,
@@ -931,17 +1047,22 @@ fn checked_instance_paths(
                 ),
             ));
         };
-        if symbol.reference() != Some(reference.as_str()) {
+        projects.insert(project.clone());
+        // Placements of one project may differ; a second project's record that
+        // disagrees is evidence of another design, not of a reused sheet.
+        if projects.len() > 1 && symbol.reference() != Some(reference.as_str()) {
             return Err(ComponentDeleteTargetError::stale(
                 path,
                 format!(
-                    "component UUID {} has a conflicting instance reference",
+                    "component UUID {} is called {reference} in project {project}, which \
+                     conflicts with its Reference property",
                     symbol.uuid
                 ),
             ));
         }
-        projects.insert(project.clone());
-        if unit != symbol.unit || !identities.insert((project, instance_path)) || projects.len() > 1
+        if unit != symbol.unit
+            || !identities.insert((project.clone(), instance_path.clone()))
+            || projects.len() > 1
         {
             return Err(ComponentDeleteTargetError::Ambiguous {
                 target: format!("component UUID {} instance records", symbol.uuid),
@@ -952,8 +1073,33 @@ fn checked_instance_paths(
                     .collect(),
             });
         }
+        placements.push(SheetPlacement {
+            project,
+            path: instance_path,
+            reference,
+        });
     }
-    Ok(identities.into_iter().collect())
+    if !placements.is_empty()
+        && !placements
+            .iter()
+            .any(|entry: &SheetPlacement| symbol.reference() == Some(entry.reference.as_str()))
+    {
+        return Err(ComponentDeleteTargetError::stale(
+            path,
+            format!(
+                "component UUID {} shows {} but its instance paths name {}",
+                symbol.uuid,
+                symbol.reference().unwrap_or("no reference"),
+                placements
+                    .iter()
+                    .map(|entry| entry.reference.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ));
+    }
+    placements.sort();
+    Ok(placements)
 }
 
 fn verify_component_expectations(
@@ -1007,7 +1153,11 @@ fn verify_component_expectations(
             ),
             (
                 "instance_paths",
-                unit["instance_paths"] == json!(target.instances),
+                unit["instance_paths"] == json!(placement_paths(&target.sheet_placements)),
+            ),
+            (
+                "sheet_placements",
+                unit["sheet_placements"] == placements_json(&target.sheet_placements),
             ),
         ] {
             if !matches {
@@ -1046,13 +1196,50 @@ struct ComponentTarget {
 impl ComponentTarget {
     fn with_fields(&self, fields: &BTreeMap<String, String>) -> Self {
         let mut expected = self.clone();
-        if let Some(reference) = fields.get("Reference") {
-            expected.reference = reference.clone();
-        }
         for unit in &mut expected.units {
             unit.fields.extend(fields.clone());
         }
         expected
+    }
+
+    /// This target after `placements` have taken the designator `new_ref`.
+    /// Mirrors KiCad: the property follows the placement it was showing.
+    fn renamed(&self, new_ref: &str, placements: &[(String, String)]) -> Self {
+        let mut expected = self.clone();
+        expected.reference = new_ref.to_owned();
+        for unit in &mut expected.units {
+            for entry in &mut unit.sheet_placements {
+                if placements
+                    .iter()
+                    .any(|(project, path)| *project == entry.project && *path == entry.path)
+                {
+                    entry.reference = new_ref.to_owned();
+                }
+            }
+            unit.sheet_placements.sort();
+            if unit.fields.get("Reference") == Some(&self.reference) {
+                unit.fields
+                    .insert("Reference".to_owned(), new_ref.to_owned());
+            }
+        }
+        expected
+    }
+
+    /// Byte ranges of the bound units in `content`, in file order. Found by
+    /// UUID, so a rename earlier in the same call cannot redirect an edit.
+    fn blocks(&self, content: &str) -> Vec<(usize, usize)> {
+        find_direct_child_blocks(content, "kicad_sch")
+            .into_iter()
+            .filter(|&(start, end)| {
+                let block = &content[start..end];
+                block.starts_with("(symbol")
+                    && self.units.iter().any(|unit| block.contains(&unit.uuid))
+                    && parse_sexp(block).is_ok_and(|node| {
+                        node.find_str("uuid")
+                            .is_some_and(|uuid| self.units.iter().any(|unit| unit.uuid == uuid))
+                    })
+            })
+            .collect()
     }
 
     fn uuids(&self) -> Vec<String> {
@@ -1077,24 +1264,64 @@ fn component_target_from_source(
     content: &str,
     reference: &str,
 ) -> Result<ComponentTarget, ComponentDeleteTargetError> {
+    component_target_on_placement(path, content, reference, None)
+}
+
+/// Bind the component called `reference`; with `sheet_instance_path`, the one
+/// that carries the name on that placement of the sheet.
+fn component_target_on_placement(
+    path: &std::path::Path,
+    content: &str,
+    reference: &str,
+    sheet_instance_path: Option<&str>,
+) -> Result<ComponentTarget, ComponentDeleteTargetError> {
     let tree =
         parse_sexp(content).map_err(|error| ComponentDeleteTargetError::from_sexp(path, error))?;
     let indexed = indexed_uuid_items(path, content)?;
-    let instances = extract_symbol_instances(&tree)
-        .into_iter()
-        .filter(|instance| instance.reference == reference)
-        .collect::<Vec<_>>();
-    if instances.is_empty() {
+    let all = extract_symbol_instances(&tree);
+    let named = symbols_named(&all, reference);
+    if named.is_empty() {
         return Err(ComponentDeleteTargetError::stale(
             path,
             format!("component {reference} is not present"),
         ));
     }
+    let instances = match sheet_instance_path {
+        None => {
+            refuse_shared_designator(&all, &named, reference)?;
+            named
+        }
+        Some(wanted) => {
+            let there = all
+                .iter()
+                .filter(|instance| {
+                    instance
+                        .sheet_placements
+                        .iter()
+                        .any(|entry| entry.path == wanted && entry.reference == reference)
+                })
+                .collect::<Vec<_>>();
+            if there.is_empty() {
+                return Err(ComponentDeleteTargetError::stale(
+                    path,
+                    format!(
+                        "no component is called {reference} on sheet instance path {wanted}; found {}",
+                        named
+                            .iter()
+                            .map(|instance| describe_symbol(instance))
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    ),
+                ));
+            }
+            there
+        }
+    };
 
     let mut by_unit: BTreeMap<u32, Vec<String>> = BTreeMap::new();
     let mut units = Vec::new();
     for instance in instances {
-        let uuid = instance.uuid.ok_or_else(|| {
+        let uuid = instance.uuid.clone().ok_or_else(|| {
             ComponentDeleteTargetError::stale(
                 path,
                 format!("component {reference} unit {} has no UUID", instance.unit),
@@ -1130,38 +1357,16 @@ fn component_target_from_source(
                 });
             }
         }
-        for instances in node.find_all("instances") {
-            for project in instances.find_all("project") {
-                for path_node in project.find_all("path") {
-                    let Some(instance_reference) = path_node.find_str("reference") else {
-                        return Err(ComponentDeleteTargetError::stale(
-                            path,
-                            format!(
-                                "component {reference} UUID {uuid} has an instance path without a reference"
-                            ),
-                        ));
-                    };
-                    if instance_reference != reference {
-                        return Err(ComponentDeleteTargetError::stale(
-                            path,
-                            format!(
-                                "component {reference} UUID {uuid} has an instance path naming {instance_reference}"
-                            ),
-                        ));
-                    }
-                }
-            }
-        }
         by_unit.entry(instance.unit).or_default().push(uuid.clone());
         let symbol = cse::sexp::parser::parse(&item.source)
             .and_then(|node| cse::Symbol::from_sexp(&node))
             .map_err(|error| ComponentDeleteTargetError::stale(path, error.to_string()))?;
-        let instance_paths = checked_instance_paths(path, &symbol)?;
+        let sheet_placements = checked_instance_paths(path, &symbol)?;
         units.push(ComponentTargetUnit {
             uuid,
             unit: instance.unit,
             fields,
-            lib_id: instance.lib_id,
+            lib_id: instance.lib_id.clone(),
             x: instance.x,
             y: instance.y,
             rotation: instance.rotation,
@@ -1169,7 +1374,7 @@ fn component_target_from_source(
             // mirror, so binding what the file already carries makes the
             // readback assert they left it alone.
             mirror: symbol.mirror.clone(),
-            instances: instance_paths,
+            sheet_placements,
         });
     }
     if let Some((unit, uuids)) = by_unit.iter().find(|(_, uuids)| uuids.len() > 1) {
@@ -1180,13 +1385,13 @@ fn component_target_from_source(
     }
     if units
         .iter()
-        .any(|unit| unit.instances != units[0].instances)
+        .any(|unit| unit.sheet_placements != units[0].sheet_placements)
     {
         return Err(ComponentDeleteTargetError::Ambiguous {
             target: format!("component {reference} hierarchy instances"),
             candidates: units
                 .iter()
-                .map(|unit| format!("{}: {:?}", unit.uuid, unit.instances))
+                .map(|unit| format!("{}: {:?}", unit.uuid, unit.sheet_placements))
                 .collect(),
         });
     }
@@ -1275,24 +1480,34 @@ fn component_mutation_readback_from_schematic(
         )
         .into_result());
     }
-    if references.len() != 1 {
+    // Units of one part agree on every placement, which is checked below; the
+    // property may show a different placement's name on each. Only symbols
+    // without instance records have nothing but the property to agree on.
+    if references.len() != 1
+        && observed
+            .iter()
+            .any(|symbol| symbol.instance_paths().is_empty())
+    {
         return Err(ComponentDeleteTargetError::Ambiguous {
             target: path.display().to_string(),
             candidates: references.iter().cloned().collect(),
         }
         .into_result());
     }
-    let reference = references.iter().next().expect("one reference").clone();
-    if expected_reference.is_some_and(|expected| expected != reference) {
-        return Err(ComponentDeleteTargetError::stale(
-            path,
-            format!(
-                "bound component UUIDs resolve to {reference}, not {}",
-                expected_reference.unwrap_or_default()
-            ),
-        )
-        .into_result());
+    let shown = references.iter().next().expect("one reference").clone();
+    if let Some(expected) = expected_reference {
+        if observed
+            .iter()
+            .any(|symbol| !typed_symbol_names(symbol).answers_to(expected))
+        {
+            return Err(ComponentDeleteTargetError::stale(
+                path,
+                format!("bound component UUIDs resolve to {shown}, not {expected}"),
+            )
+            .into_result());
+        }
     }
+    let reference = expected_reference.map_or(shown, str::to_owned);
 
     observed.sort_by(|left, right| {
         left.unit
@@ -1318,59 +1533,27 @@ fn component_mutation_readback_from_schematic(
                 .into_result());
             }
         }
-        let instance_paths =
+        let sheet_placements =
             checked_instance_paths(path, symbol).map_err(|error| error.into_result())?;
         if component_instances
             .as_ref()
-            .is_some_and(|expected| expected != &instance_paths)
+            .is_some_and(|expected| expected != &sheet_placements)
         {
             return Err(ComponentDeleteTargetError::Ambiguous {
                 target: format!("component {reference} hierarchy instances"),
                 candidates: observed
                     .iter()
-                    .map(|symbol| format!("{}: {:?}", symbol.uuid, symbol.instance_paths()))
+                    .map(|symbol| format!("{}: {:?}", symbol.uuid, symbol.instances()))
                     .collect(),
             }
             .into_result());
         }
-        component_instances = Some(instance_paths.clone());
-        let mut instance_references = Vec::new();
-        for instances in symbol
-            .raw_sub_nodes
+        let mut instance_references = sheet_placements
             .iter()
-            .filter(|node| node.tag() == Some("instances"))
-        {
-            for project in instances.find_all("project") {
-                for path_node in project.find_all("path") {
-                    let Some(instance_reference) = path_node.get_value("reference") else {
-                        return Err(ComponentDeleteTargetError::stale(
-                            path,
-                            format!(
-                                "component UUID {} has an instance path without a reference",
-                                symbol.uuid
-                            ),
-                        )
-                        .into_result());
-                    };
-                    instance_references.push(instance_reference.to_owned());
-                }
-            }
-        }
+            .map(|entry| entry.reference.clone())
+            .collect::<Vec<_>>();
         instance_references.sort();
         instance_references.dedup();
-        if let Some(stale_reference) = instance_references
-            .iter()
-            .find(|instance_reference| **instance_reference != reference)
-        {
-            return Err(ComponentDeleteTargetError::stale(
-                path,
-                format!(
-                    "component UUID {} renders as {reference} but an instance path still names {stale_reference}",
-                    symbol.uuid
-                ),
-            )
-            .into_result());
-        }
         // Where each field's text actually sits in the observed schematic, so
         // a move can be checked rather than taken on trust.
         let mut field_placements = serde_json::Map::new();
@@ -1420,12 +1603,15 @@ fn component_mutation_readback_from_schematic(
             "lib_id": symbol.lib_id,
             "fields": fields,
             "field_placements": field_placements,
-            "instance_paths": instance_paths,
-            "instance_references": instance_references
+            "instance_paths": placement_paths(&sheet_placements),
+            "instance_references": instance_references,
+            "sheet_placements": placements_json(&sheet_placements)
         }));
+        component_instances = Some(sheet_placements);
     }
     let anchor = observed[0];
     let fields = units[0]["fields"].clone();
+    let sheet_placements = units[0]["sheet_placements"].clone();
     let anchor_mirror = anchor.mirror.as_deref().unwrap_or("");
     Ok(json!({
         "schematic": committed.filepath().display().to_string(),
@@ -1442,7 +1628,8 @@ fn component_mutation_readback_from_schematic(
         "mirror_y": anchor_mirror.contains('y'),
         "unit_count": units.len(),
         "units": units,
-        "fields": fields
+        "fields": fields,
+        "sheet_placements": sheet_placements
     }))
 }
 
@@ -1660,6 +1847,7 @@ fn copy_component_observation(result: &mut serde_json::Value, observed: &serde_j
         "unit_count",
         "units",
         "fields",
+        "sheet_placements",
     ] {
         result[key] = observed[key].clone();
     }
@@ -1749,6 +1937,7 @@ async fn handle_delete_schematic_component(
         "deleted": reference,
         "deleted_units": unit_uuids.len(),
         "deleted_unit_uuids": unit_uuids,
+        "deleted_sheet_placements": outcome.placements_by_reference[&reference],
         "removed_no_connects_count": outcome.marker_uuids.len(),
         "removed_no_connect_uuids": outcome.marker_uuids,
         "junctions_added_count": outcome.added_junctions.len(),
@@ -1769,6 +1958,7 @@ pub(crate) struct ComponentDeletePlan {
     before_items: BTreeMap<String, IndexedSchematicItem>,
     unit_uuids: Vec<String>,
     units_by_reference: BTreeMap<String, Vec<String>>,
+    placements_by_reference: BTreeMap<String, serde_json::Value>,
     marker_uuids: Vec<String>,
     item_uuids: Vec<String>,
 }
@@ -1776,6 +1966,9 @@ pub(crate) struct ComponentDeletePlan {
 #[derive(Debug)]
 pub(crate) struct ComponentDeleteOutcome {
     pub(crate) units_by_reference: BTreeMap<String, Vec<String>>,
+    /// Every sheet placement each deleted component disappeared from, with the
+    /// designator it had there: deleting a symbol removes it from all of them.
+    pub(crate) placements_by_reference: BTreeMap<String, serde_json::Value>,
     pub(crate) marker_uuids: Vec<String>,
     pub(crate) item_uuids: Vec<String>,
     pub(crate) added_junctions: Vec<String>,
@@ -1926,32 +2119,30 @@ pub(crate) fn plan_component_and_item_deletions(
         }
     }
     let instances = extract_symbol_instances(&tree);
-    let selected = instances
-        .iter()
-        .filter(|instance| references.contains(&instance.reference))
-        .collect::<Vec<_>>();
-    let found = selected
-        .iter()
-        .map(|instance| instance.reference.clone())
-        .collect::<BTreeSet<_>>();
-    if let Some(missing) = references.difference(&found).next() {
-        return Err(ComponentDeleteTargetError::stale(
-            path,
-            format!("component {missing} is not present"),
-        ));
+    // Two names of one part on a reused sheet select the same symbols.
+    let mut selected = Vec::new();
+    let mut placements_by_reference = BTreeMap::new();
+    for reference in &references {
+        let named = symbols_named(&instances, reference);
+        let Some(first) = named.first() else {
+            return Err(ComponentDeleteTargetError::stale(
+                path,
+                format!("component {reference} is not present"),
+            ));
+        };
+        refuse_shared_designator(&instances, &named, reference)?;
+        placements_by_reference.insert(reference.clone(), placements_json(&first.sheet_placements));
+        selected.extend(named.into_iter().map(|instance| (reference, instance)));
     }
 
     let mut by_unit: BTreeMap<(String, u32), Vec<String>> = BTreeMap::new();
     let mut units_by_reference: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut unit_uuids = Vec::new();
-    for instance in &selected {
+    for &(reference, instance) in &selected {
         let uuid = instance.uuid.clone().ok_or_else(|| {
             ComponentDeleteTargetError::stale(
                 path,
-                format!(
-                    "component {} unit {} has no UUID",
-                    instance.reference, instance.unit
-                ),
+                format!("component {reference} unit {} has no UUID", instance.unit),
             )
         })?;
         if before_items
@@ -1964,11 +2155,11 @@ pub(crate) fn plan_component_and_item_deletions(
             ));
         }
         by_unit
-            .entry((instance.reference.clone(), instance.unit))
+            .entry((reference.clone(), instance.unit))
             .or_default()
             .push(uuid.clone());
         units_by_reference
-            .entry(instance.reference.clone())
+            .entry(reference.clone())
             .or_default()
             .push(uuid.clone());
         unit_uuids.push(uuid);
@@ -1985,12 +2176,6 @@ pub(crate) fn plan_component_and_item_deletions(
     }
     unit_uuids.sort();
     unit_uuids.dedup();
-    if unit_uuids.len() != selected.len() {
-        return Err(ComponentDeleteTargetError::Ambiguous {
-            target: format!("components {reference_label}"),
-            candidates: unit_uuids,
-        });
-    }
 
     // Require every placed symbol's library definition to resolve before
     // deciding marker ownership or junction validity. Unknown pins are stale
@@ -2143,6 +2328,7 @@ pub(crate) fn plan_component_and_item_deletions(
         before_items,
         unit_uuids,
         units_by_reference,
+        placements_by_reference,
         marker_uuids,
         item_uuids,
     })
@@ -2175,7 +2361,7 @@ pub(crate) fn commit_component_deletion(
     for reference in plan.units_by_reference.keys() {
         let remaining = extract_symbol_instances(&after_tree)
             .into_iter()
-            .filter(|instance| instance.reference == *reference)
+            .filter(|instance| instance.names().answers_to(reference))
             .count();
         if remaining != 0 {
             return Ok(Err(ComponentDeleteTargetError::stale(
@@ -2220,6 +2406,7 @@ pub(crate) fn commit_component_deletion(
 
     Ok(Ok(ComponentDeleteOutcome {
         units_by_reference: plan.units_by_reference,
+        placements_by_reference: plan.placements_by_reference,
         marker_uuids: plan.marker_uuids,
         item_uuids: plan.item_uuids,
         added_junctions,
@@ -2358,7 +2545,26 @@ pub(crate) fn set_property_value(
     new_value: &str,
     add_missing: bool,
 ) -> Result<(String, PropertyWriteCounts), String> {
-    let blocks = find_all_symbol_instance_blocks(content, reference);
+    set_property_value_in(
+        content,
+        find_all_symbol_instance_blocks(content, reference),
+        reference,
+        field,
+        new_value,
+        add_missing,
+    )
+}
+
+/// [`set_property_value`] on symbol blocks the caller has already bound;
+/// `reference` only names the component in errors.
+fn set_property_value_in(
+    content: &str,
+    blocks: Vec<(usize, usize)>,
+    reference: &str,
+    field: &str,
+    new_value: &str,
+    add_missing: bool,
+) -> Result<(String, PropertyWriteCounts), String> {
     if blocks.is_empty() {
         return Err(format!("symbol '{reference}' not found in this schematic"));
     }
@@ -2480,12 +2686,12 @@ impl PlacementRefusal {
 
 fn set_property_placement(
     content: &str,
+    blocks: Vec<(usize, usize)>,
     reference: &str,
     field: &str,
     placement: &FieldPlacement,
     only_unit: Option<u32>,
 ) -> Result<(String, usize), PlacementRefusal> {
-    let blocks = find_all_symbol_instance_blocks(content, reference);
     if blocks.is_empty() {
         return Err(PlacementRefusal::TargetMissing(format!(
             "symbol '{reference}' not found in this schematic"
@@ -2660,46 +2866,70 @@ fn set_property_placement(
     Ok((apply_edits(content.to_string(), edits), touched))
 }
 
-/// Rewrite the `(reference "…")` inside every unit's `(instances …)` block.
+/// Give `target` the designator `new_ref` wherever it is now called
+/// `target.reference`, or only on `sheet_instance_path` when given.
 ///
-/// Returns the updated content and how many were rewritten. A multi-unit part
-/// is placed once per unit and each placement carries its own instances block,
-/// so a rename has to reach all of them or the units disagree about their own
-/// designator.
-fn rewrite_instance_references(
+/// A designator lives in two places: the property renders, and the `(reference
+/// …)` in each `(instances …)` path is what KiCad builds the netlist from
+/// (#157). Every unit carries its own copy of both. Placements using another
+/// name are left alone, and so is a property that shows one of those.
+///
+/// Returns the content, the `(project, path)` of each renamed placement, and
+/// how many properties and instance records changed.
+#[allow(clippy::type_complexity)]
+fn rename_placements(
     content: &str,
-    old_ref: &str,
+    target: &ComponentTarget,
     new_ref: &str,
-) -> Result<(String, usize), String> {
-    let blocks = find_all_symbol_instance_blocks(content, new_ref);
-    if blocks.is_empty() {
-        return Err(format!("symbol '{old_ref}' not found after the rename"));
-    }
+    sheet_instance_path: Option<&str>,
+) -> Result<(String, Vec<(String, String)>, usize, usize), String> {
+    use super::sch_annotate::{placed_symbols, plan_edits, AnnotationPlan, Assignment};
 
-    let search = format!(r#"(reference "{old_ref}")"#);
-    let replacement = format!(r#"(reference "{new_ref}")"#);
-    let mut edits = Vec::new();
-    for (start, end) in &blocks {
-        let block = &content[*start..*end];
-        let mut from = 0usize;
-        while let Some(rel) = block[from..].find(&search) {
-            let at = *start + from + rel;
-            edits.push(SexpEdit::replace(
-                at,
-                at + search.len(),
-                replacement.clone(),
-            ));
-            from += rel + search.len();
+    let old_ref = &target.reference;
+    // Only the bound units: an unrelated symbol the annotator cannot read is
+    // no reason to refuse this rename.
+    let mut own = String::from("(kicad_sch ");
+    for (start, end) in target.blocks(content) {
+        own.push_str(&content[start..end]);
+    }
+    own.push(')');
+    let symbols = placed_symbols(&parse_sexp(&own).map_err(|error| error.to_string())?)?;
+    let escaped = escape_property_text(new_ref);
+    let mut plan = AnnotationPlan::default();
+    let mut renamed = BTreeSet::new();
+    let mut shown = 0;
+    for symbol in &symbols {
+        shown += usize::from(symbol.property_reference == *old_ref);
+        for entry in &symbol.paths {
+            if entry.reference != *old_ref
+                || sheet_instance_path.is_some_and(|wanted| wanted != entry.path)
+            {
+                continue;
+            }
+            renamed.insert((entry.project.clone(), entry.path.clone()));
+            plan.assignments.push(Assignment {
+                uuid: symbol.uuid.clone(),
+                unit: symbol.unit,
+                project: entry.project.clone(),
+                path: entry.path.clone(),
+                from: old_ref.clone(),
+                to: escaped.clone(),
+            });
         }
     }
-    if edits.is_empty() {
+    if plan.assignments.is_empty() {
         return Err(format!(
-            "'{new_ref}' has no (reference \"{old_ref}\") in its instances path — \
-             the property was renamed but the netlist still reads the old designator"
+            "'{old_ref}' has no (reference \"{old_ref}\") in its instances path, so the netlist \
+             would keep the old designator"
         ));
     }
-    let count = edits.len();
-    Ok((apply_edits(content.to_string(), edits), count))
+    let edits = plan_edits(content, &symbols, &plan)?;
+    Ok((
+        apply_edits(content.to_string(), edits),
+        renamed.into_iter().collect(),
+        shown,
+        plan.assignments.len(),
+    ))
 }
 
 async fn handle_edit_schematic_component(
@@ -2714,21 +2944,36 @@ async fn handle_edit_schematic_component(
 
     let mut content = read_consistent(&sch_path)?;
     let expected = content.clone();
-    let target = match component_target_from_source(&sch_path, &expected, &reference) {
+    let sheet_instance_path = match super::sch_annotate::opt_string(args, "sheet_instance_path") {
+        Ok(path) => path,
+        Err(error) => return Ok(error),
+    };
+    let target = match component_target_on_placement(
+        &sch_path,
+        &expected,
+        &reference,
+        sheet_instance_path.as_deref(),
+    ) {
         Ok(target) => target,
         Err(error) => return Ok(error.into_result()),
     };
+    let mut expected_target = target.clone();
     let mut changed = Vec::new();
     let mut expected_fields = BTreeMap::new();
-    let mut edit_reference = reference.as_str();
 
     let mut errors: Vec<String> = Vec::new();
     // A macro rather than a closure: the body also needs `changed`/`errors`
-    // between calls (the instances rewrite below, and the custom-field loop),
-    // and a closure capturing them mutably would lock both for its lifetime.
+    // between calls (the custom-field loop), and a closure capturing them mutably would lock both for its lifetime.
     macro_rules! apply {
         ($field:expr, $new_val:expr) => {
-            match set_property_value(&content, edit_reference, $field, $new_val, false) {
+            match set_property_value_in(
+                &content,
+                target.blocks(&content),
+                &reference,
+                $field,
+                $new_val,
+                false,
+            ) {
                 Ok((updated, counts)) => {
                     content = updated;
                     expected_fields.insert($field.to_owned(), $new_val.to_owned());
@@ -2743,27 +2988,16 @@ async fn handle_edit_schematic_component(
     }
 
     if let Some(new_ref) = opt_str(args, "new_reference") {
-        let before_rename = content.clone();
-        let before_changes = changed.len();
-        let before_expected_fields = expected_fields.clone();
-        apply!("Reference", new_ref);
-        // A designator lives in TWO places. The (property "Reference" …) is
-        // what renders; the (reference …) inside (instances …) is what KiCad
-        // reads when it builds the netlist. Rewriting only the property leaves
-        // the netlist on the old designator, so the rename appears to work in
-        // eeschema and is ignored everywhere it matters (#157).
-        match rewrite_instance_references(&content, &reference, new_ref) {
-            Ok((updated, count)) => {
+        match rename_placements(&content, &target, new_ref, sheet_instance_path.as_deref()) {
+            Ok((updated, renamed, properties, records)) => {
                 content = updated;
-                edit_reference = new_ref;
-                changed.push(format!("instances reference → {new_ref} ({count})"));
+                expected_target = target.renamed(new_ref, &renamed);
+                if properties > 0 {
+                    changed.push(format!("Reference → {new_ref} ({properties} unit(s))"));
+                }
+                changed.push(format!("instances reference → {new_ref} ({records})"));
             }
-            Err(why) => {
-                content = before_rename;
-                changed.truncate(before_changes);
-                expected_fields = before_expected_fields;
-                errors.push(format!("instances reference: {why}"));
-            }
+            Err(why) => errors.push(format!("instances reference: {why}")),
         }
     }
     if let Some(val) = opt_str(args, "value") {
@@ -2794,7 +3028,14 @@ async fn handle_edit_schematic_component(
                 ));
                 continue;
             }
-            match set_property_value(&content, edit_reference, name, value, true) {
+            match set_property_value_in(
+                &content,
+                target.blocks(&content),
+                &reference,
+                name,
+                value,
+                true,
+            ) {
                 Ok((updated, counts)) => {
                     content = updated;
                     expected_fields.insert(name.clone(), value.to_owned());
@@ -2880,7 +3121,14 @@ async fn handle_edit_schematic_component(
                 ));
                 continue;
             }
-            match set_property_placement(&content, edit_reference, name, &placement, only_unit) {
+            match set_property_placement(
+                &content,
+                target.blocks(&content),
+                &reference,
+                name,
+                &placement,
+                only_unit,
+            ) {
                 Ok((updated, touched)) => {
                     content = updated;
                     applied_placements.push((name.clone(), placement));
@@ -2925,7 +3173,7 @@ async fn handle_edit_schematic_component(
         )));
     }
 
-    let intent = ComponentMutationIntent::new(target.with_fields(&expected_fields))
+    let intent = ComponentMutationIntent::new(expected_target.with_fields(&expected_fields))
         .with_field_placements(applied_placements, placement_unit);
     let observed = if !changed.is_empty() {
         let item_ids = match target.item_ids() {
@@ -2993,10 +3241,10 @@ async fn handle_get_schematic_component(
 
     let sch = cse::Schematic::load(&sch_path)?;
 
-    let placed: Vec<_> = sch
-        .symbols
-        .iter()
-        .filter(|symbol| symbol.reference() == Some(reference.as_str()))
+    let names: Vec<_> = sch.symbols.iter().map(typed_symbol_names).collect();
+    let placed: Vec<_> = select_named(&names, &reference)
+        .into_iter()
+        .map(|index| &sch.symbols[index])
         .collect();
     let Some(anchor) = placed.iter().copied().min_by_key(|symbol| symbol.unit) else {
         return Ok(CallToolResult::error(format!(
@@ -3024,7 +3272,7 @@ async fn handle_get_schematic_component(
         })
         .collect();
     Ok(CallToolResult::json(&json!({
-        "reference": anchor.reference().unwrap_or("?"),
+        "reference": reference,
         "value": anchor.value_str().unwrap_or(""),
         "footprint": anchor.footprint().unwrap_or(""),
         "lib_id": anchor.lib_id,
@@ -3036,7 +3284,8 @@ async fn handle_get_schematic_component(
         "uuid": anchor.uuid,
         "unit_count": units.len(),
         "units": units,
-        "properties": symbol_properties(anchor)
+        "properties": symbol_properties(anchor),
+        "sheet_placements": placements_json(&typed_symbol_names(anchor).sheet_placements)
     })))
 }
 
@@ -3054,7 +3303,7 @@ async fn handle_list_schematic_components(
             let (x, y) = sym.position();
             let rotation = sym.at.rotation.unwrap_or(0.0);
             let mirror = sym.mirror.as_deref().unwrap_or("");
-            json!({
+            let mut item = json!({
                 "reference": sym.reference().unwrap_or("?"),
                 "value": sym.value_str().unwrap_or(""),
                 "footprint": sym.footprint().unwrap_or(""),
@@ -3065,7 +3314,16 @@ async fn handle_list_schematic_components(
                 "mirror_x": mirror.contains('x'),
                 "mirror_y": mirror.contains('y'),
                 "properties": symbol_properties(sym)
-            })
+            });
+            // Only a reused sheet has more names than `reference` shows.
+            let placements = typed_symbol_names(sym).sheet_placements;
+            if placements
+                .iter()
+                .any(|entry| entry.reference != placements[0].reference)
+            {
+                item["sheet_placements"] = placements_json(&placements);
+            }
+            item
         })
         .collect();
 
@@ -3400,6 +3658,16 @@ async fn handle_annotate_schematic(
             Ok(value) => value,
             Err(refusal) => return Ok(refusal),
         },
+        start_number: match opt_u32(args, "start_number") {
+            Ok(Some(0)) => {
+                return Ok(crate::tools::invalid_arg(
+                    "start_number",
+                    "expected a positive integer",
+                ))
+            }
+            Ok(value) => value.unwrap_or(1),
+            Err(refusal) => return Ok(refusal),
+        },
         project: match opt_string(args, "project") {
             Ok(value) => value,
             Err(refusal) => return Ok(refusal),
@@ -3430,10 +3698,7 @@ fn pin_locations_for_reference(
     reference: &str,
 ) -> Result<serde_json::Value, String> {
     let instances = extract_symbol_instances(tree);
-    let placed: Vec<_> = instances
-        .iter()
-        .filter(|instance| instance.reference == reference)
-        .collect();
+    let placed = symbols_named(&instances, reference);
     let Some(anchor) = placed.iter().copied().min_by_key(|instance| instance.unit) else {
         return Err(format!("Component '{reference}' not found"));
     };
@@ -3625,7 +3890,14 @@ async fn handle_add_component_annotation(
     // A new key is anchored separately at every unit's own position and uses
     // that block's indentation. A partially populated legacy component is
     // repaired by updating existing copies and adding only the missing ones.
-    let (new_content, _) = match set_property_value(&content, &reference, &key, &value, true) {
+    let (new_content, _) = match set_property_value_in(
+        &content,
+        target.blocks(&content),
+        &reference,
+        &key,
+        &value,
+        true,
+    ) {
         Ok(updated) => updated,
         Err(why) => return Ok(CallToolResult::error(format!("{key}: {why}"))),
     };
@@ -3715,13 +3987,26 @@ async fn handle_group_components(
             }
             Err(error) => return Ok(error.into_result()),
         };
-        match set_property_value(&content, reference, "Group", &group_name, true) {
+        match set_property_value_in(
+            &content,
+            target.blocks(&content),
+            reference,
+            "Group",
+            &group_name,
+            true,
+        ) {
             Ok((updated, _)) => {
                 content = updated;
-                item_ids.extend(match target.item_ids() {
+                let ids = match target.item_ids() {
                     Ok(item_ids) => item_ids,
                     Err(error) => return Ok(error.into_result()),
-                });
+                };
+                // Two names of one part on a reused sheet bind the same items.
+                for id in ids {
+                    if !item_ids.contains(&id) {
+                        item_ids.push(id);
+                    }
+                }
                 targets.push(target);
             }
             Err(error) => errors.push(format!("{reference}: {error}")),
@@ -3808,7 +4093,7 @@ async fn handle_update_symbols_from_library(
     if let Some(refs) = &only {
         if let Some(missing) = refs
             .iter()
-            .find(|r| !instances.iter().any(|i| &i.reference == *r))
+            .find(|r| symbols_named(&instances, r).is_empty())
         {
             return Ok(CallToolResult::error(format!(
                 "Component '{}' not found in {}",
@@ -3820,12 +4105,16 @@ async fn handle_update_symbols_from_library(
 
     // One definition serves every instance of a lib_id, so refresh each once.
     let mut lib_ids: Vec<String> = Vec::new();
-    for inst in instances {
-        if only.as_ref().is_some_and(|r| !r.contains(&inst.reference)) {
-            continue;
-        }
+    let wanted = match &only {
+        Some(refs) => refs
+            .iter()
+            .flat_map(|reference| symbols_named(&instances, reference))
+            .collect(),
+        None => instances.iter().collect::<Vec<_>>(),
+    };
+    for inst in wanted {
         if !lib_ids.contains(&inst.lib_id) {
-            lib_ids.push(inst.lib_id);
+            lib_ids.push(inst.lib_id.clone());
         }
     }
 
@@ -3921,19 +4210,27 @@ async fn handle_reset_schematic_field_positions(
     let mut unchanged = Vec::new();
     let mut no_anchor = Vec::new();
     let mut no_property = Vec::new();
-    let mut missing: Vec<String> = only
-        .clone()
-        .map(|r| r.into_iter().collect())
-        .unwrap_or_default();
+    let names: Vec<_> = sch.symbols.iter().map(typed_symbol_names).collect();
+    let mut missing: Vec<String> = Vec::new();
+    let wanted = only.map(|references| {
+        let mut wanted = BTreeSet::new();
+        for reference in references {
+            let named = select_named(&names, &reference);
+            if named.is_empty() {
+                missing.push(reference);
+            }
+            wanted.extend(named);
+        }
+        wanted
+    });
 
-    for sym in sch.symbols.iter_mut() {
+    for (index, sym) in sch.symbols.iter_mut().enumerate() {
         let Some(reference) = sym.reference().map(String::from) else {
             continue;
         };
-        if only.as_ref().is_some_and(|r| !r.contains(&reference)) {
+        if wanted.as_ref().is_some_and(|w| !w.contains(&index)) {
             continue;
         }
-        missing.retain(|r| r != &reference);
 
         let anchor = anchors.get(&sym.lib_id).copied().unwrap_or_default();
         let mirror = sym.mirror.as_deref().unwrap_or("");
@@ -4050,11 +4347,6 @@ async fn handle_replace_component(
         )));
     }
     let parsed = parse_sexp(&content)?;
-    let current_units: Vec<u32> = extract_symbol_instances(&parsed)
-        .into_iter()
-        .filter(|instance| instance.reference == reference)
-        .map(|instance| instance.unit)
-        .collect();
 
     let src = match crate::tools::library::KiCadSymbolSource::for_file(&sch_path) {
         Ok(source) => source,
@@ -4068,6 +4360,8 @@ async fn handle_replace_component(
         Ok(target) => target,
         Err(error) => return Ok(error.into_result()),
     };
+    let blocks = target.blocks(&content);
+    let current_units: Vec<u32> = target.units.iter().map(|unit| unit.unit).collect();
     let embedded_unit_count = parsed
         .find("lib_symbols")
         .and_then(|libraries| {

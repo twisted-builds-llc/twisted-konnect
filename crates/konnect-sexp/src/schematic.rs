@@ -294,9 +294,104 @@ pub struct SymbolInstance {
     /// Selected unit of a multi-unit symbol (`(unit N)`, 1-based). Defaults
     /// to 1 when the instance carries no unit — eeschema always writes one.
     pub unit: u32,
+    /// The designator this symbol carries on every placement of its sheet,
+    /// from the `(instances …)` block, in file order. A sheet file placed
+    /// twice gives each symbol two entries, normally with different names.
+    pub sheet_placements: Vec<SheetPlacement>,
+}
+
+/// One `(project … (path … (reference …)))` record of a placed symbol.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SheetPlacement {
+    pub project: String,
+    pub path: String,
+    pub reference: String,
+}
+
+/// What identifies a placed symbol by designator, whichever model it was read
+/// through.
+#[derive(Debug, Clone, Default)]
+pub struct SymbolNames {
+    /// The `Reference` property: the name on whichever placement KiCad
+    /// displayed when it last saved the file.
+    pub property: String,
+    pub sheet_placements: Vec<SheetPlacement>,
+    pub lib_id: String,
+    pub unit: u32,
+}
+
+impl SymbolNames {
+    /// Whether `reference` names this symbol on any placement of its sheet.
+    ///
+    /// Records of several projects are not consulted: the file alone does not
+    /// say which project is open, and another project's `R1` is not this one's.
+    /// Such a symbol answers only to its property.
+    pub fn answers_to(&self, reference: &str) -> bool {
+        self.property == reference
+            || (self
+                .sheet_placements
+                .iter()
+                .all(|entry| entry.project == self.sheet_placements[0].project)
+                && self
+                    .sheet_placements
+                    .iter()
+                    .any(|entry| entry.reference == reference))
+    }
+}
+
+/// Indices of the symbols that make up the component called `reference`.
+///
+/// A symbol whose property shows the name is taken first. One that carries the
+/// name only on another placement is taken when no property shows it, or when
+/// it is a further unit of the same part. It is never added beside a symbol
+/// that already fills its unit: that is a second part sharing the designator,
+/// and an edit aimed at one must not reach the other.
+pub fn select_named(symbols: &[SymbolNames], reference: &str) -> Vec<usize> {
+    let by_property = (0..symbols.len())
+        .filter(|&index| symbols[index].property == reference)
+        .collect::<Vec<_>>();
+    (0..symbols.len())
+        .filter(|&index| {
+            let symbol = &symbols[index];
+            symbol.answers_to(reference)
+                && (by_property.is_empty()
+                    || by_property.contains(&index)
+                    || (by_property
+                        .iter()
+                        .all(|&shown| symbols[shown].unit != symbol.unit)
+                        && by_property
+                            .iter()
+                            .any(|&shown| symbols[shown].lib_id == symbol.lib_id)))
+        })
+        .collect()
+}
+
+/// The placed symbols that make up the component called `reference`, by the
+/// rule of [`select_named`].
+pub fn symbols_named<'a>(
+    instances: &'a [SymbolInstance],
+    reference: &str,
+) -> Vec<&'a SymbolInstance> {
+    let names = instances
+        .iter()
+        .map(SymbolInstance::names)
+        .collect::<Vec<_>>();
+    select_named(&names, reference)
+        .into_iter()
+        .map(|index| &instances[index])
+        .collect()
 }
 
 impl SymbolInstance {
+    pub fn names(&self) -> SymbolNames {
+        SymbolNames {
+            property: self.reference.clone(),
+            sheet_placements: self.sheet_placements.clone(),
+            lib_id: self.lib_id.clone(),
+            unit: self.unit,
+        }
+    }
+
     /// The `lib_symbols` entry name this instance resolves through: `lib_name`
     /// when KiCAD wrote one, otherwise `lib_id`. Mirrors eeschema's
     /// `SCH_SYMBOL::GetSchSymbolLibraryName()`.
@@ -598,6 +693,7 @@ mod symbol_bounds_tests {
             mirror_y: false,
             uuid: None,
             unit: 1,
+            sheet_placements: Vec::new(),
         }
     }
 
@@ -713,6 +809,27 @@ pub fn extract_symbol_instances(tree: &SexpNode) -> Vec<SymbolInstance> {
 
             let unit = node.find_f64("unit").map(|u| u as u32).unwrap_or(1);
 
+            let mut sheet_placements = Vec::new();
+            for project in node
+                .find_all("instances")
+                .into_iter()
+                .flat_map(|instances| instances.find_all("project"))
+            {
+                let name = project.get(1).and_then(|n| n.as_str()).unwrap_or("");
+                for path in project.find_all("path") {
+                    if let (Some(path_name), Some(reference)) = (
+                        path.get(1).and_then(|n| n.as_str()),
+                        path.find_str("reference"),
+                    ) {
+                        sheet_placements.push(SheetPlacement {
+                            project: name.to_string(),
+                            path: path_name.to_string(),
+                            reference: reference.to_string(),
+                        });
+                    }
+                }
+            }
+
             Some(SymbolInstance {
                 reference: prop("Reference"),
                 value: prop("Value"),
@@ -726,6 +843,7 @@ pub fn extract_symbol_instances(tree: &SexpNode) -> Vec<SymbolInstance> {
                 mirror_y,
                 uuid,
                 unit,
+                sheet_placements,
             })
         })
         .collect()
